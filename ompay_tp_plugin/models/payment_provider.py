@@ -1,5 +1,7 @@
 # Part of the OMPAY payment provider for Odoo.
 
+import requests
+
 from odoo import _, api, fields, models
 from odoo.exceptions import ValidationError
 
@@ -40,8 +42,6 @@ class PaymentProvider(models.Model):
         ],
         default='bank_hosted',
         required_if_provider='ompay',
-        # Not copied, like the PCI acknowledgement below: a duplicated provider (or the copy Odoo
-        # makes when a company is created) starts as Bank Hosted instead of failing the PCI check.
         copy=False,
     )
     ompay_pci_ack = fields.Boolean(
@@ -55,12 +55,7 @@ class PaymentProvider(models.Model):
 
     @api.constrains('ompay_flow', 'ompay_pci_ack')
     def _check_ompay_merchant_hosted_is_acknowledged(self):
-        """Refuse to enable the Merchant Hosted flow without a PCI acknowledgement.
-
-        Handling raw card numbers places the merchant in the heaviest PCI compliance
-        tier. Making this an explicit, deliberate step keeps a merchant from switching
-        into it without realising the obligation they take on.
-        """
+        """Require the PCI acknowledgement."""
         for provider in self.filtered(lambda p: p.code == 'ompay'):
             if provider.ompay_flow == 'merchant_hosted' and not provider.ompay_pci_ack:
                 raise ValidationError(_(
@@ -71,13 +66,7 @@ class PaymentProvider(models.Model):
 
     @api.constrains('is_published', 'ompay_api_key', 'ompay_api_secret')
     def _check_ompay_credentials_are_set_before_publishing(self):
-        """Refuse to publish OMPAY without its key and secret.
-
-        Odoo 20 asks for the credentials of a live provider only. A provider that customers can
-        see but has no credentials would be offered at checkout and then refuse every payment, so
-        the sandbox needs them as well as soon as the provider is published. (The secret is
-        readable by administrators only, hence the sudo.)
-        """
+        """Require the credentials before publishing."""
         for provider in self.sudo().filtered(lambda p: p.code == 'ompay' and p.is_published):
             if not (provider.ompay_api_key and provider.ompay_api_secret):
                 raise ValidationError(_(
@@ -104,31 +93,60 @@ class PaymentProvider(models.Model):
         return const.DEFAULT_PAYMENT_METHOD_CODES
 
     def _ompay_is_production(self):
-        """Return whether the provider points at the live API.
-
-        Odoo's own live mode switch (`is_live`) is the single source of truth here, so there is
-        no separate environment setting to keep in sync with it. Odoo 20 replaced the
-        `state` field (disabled / test / enabled) of earlier versions with this switch.
-
-        Note: `self.ensure_one()`
-
-        :return: Whether live credentials and URLs should be used.
-        :rtype: bool
-        """
+        """Return whether the provider points at the live API."""
         self.ensure_one()
         return self.is_live
 
     @staticmethod
     def _ompay_round_amount(amount, currency_code):
-        """Round an amount to the precision the currency expects.
-
-        :param float amount: The amount to round.
-        :param str currency_code: The ISO-4217 code of the currency.
-        :return: The rounded amount.
-        :rtype: float
-        """
+        """Round an amount to the precision the currency expects."""
         decimals = 3 if (currency_code or '').upper() in const.THREE_DECIMAL_CURRENCIES else 2
         return round(float(amount), decimals)
+
+    def _ompay_fetch_refunds(self, transaction_id, *, reference=None):
+        """Return the refunds OMPAY lists for a payment."""
+        self.ensure_one()
+        data = self._send_api_request(
+            'GET', const.ENDPOINT_TRANSACTION % transaction_id, reference=reference
+        )
+        return (data.get('refund_summary') or {}).get('refunds') or []
+
+    def _ompay_request_refund(self, transaction_id, amount, *, reference=None):
+        """Send a refund to OMPAY."""
+        self.ensure_one()
+        endpoint = const.ENDPOINT_REFUND % transaction_id
+        url = self._build_request_url(endpoint)
+        payload = {'amount': amount}
+        self._log_request('POST', url, payload, reference=reference)
+        try:
+            response = requests.request(
+                'POST', url, json=payload,
+                headers=self._build_request_headers('POST', endpoint, payload),
+                timeout=const.REFUND_TIMEOUT,
+            )
+        except requests.exceptions.ConnectTimeout:
+            raise ValidationError(_("Could not establish the connection to the payment provider."))
+        except requests.exceptions.RequestException:
+            return None
+        self._log_response(response, reference=reference)
+
+        if response.status_code >= 500 or response.status_code == 408:
+            return None
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        data = body.get('data') if isinstance(body, dict) else None
+        if isinstance(data, dict) and (
+            (data.get('refund_status') or '').upper() in const.PAYMENT_STATUS_MAPPING['pending']
+        ):
+            return None
+        if response.status_code >= 400:
+            raise ValidationError(_(
+                "The payment provider rejected the request.\n%s",
+                self._parse_response_error(response),
+            ))
+        return data if isinstance(data, dict) else None
 
     # === REQUEST HELPERS === #
 
@@ -140,11 +158,7 @@ class PaymentProvider(models.Model):
         return f'{base_url}{endpoint}'
 
     def _build_request_headers(self, *args, **kwargs):
-        """Override of `payment` to build the request headers.
-
-        OMPAY identifies the account by these two headers alone; there is no
-        merchant id to send.
-        """
+        """Override of `payment` to build the request headers."""
         if self.code != 'ompay':
             return super()._build_request_headers(*args, **kwargs)
         return {
@@ -161,12 +175,7 @@ class PaymentProvider(models.Model):
         super()._log_request(method, url, payload, reference=reference)
 
     def _parse_response_content(self, response, **kwargs):
-        """Override of `payment` to unwrap the OMPAY response envelope.
-
-        Every OMPAY response is shaped `{"success": true, "data": {...}}`. Callers
-        want the inner payload, so it is unwrapped once here rather than at each
-        call site.
-        """
+        """Override of `payment` to unwrap the OMPAY response envelope."""
         if self.code != 'ompay':
             return super()._parse_response_content(response, **kwargs)
 
@@ -191,13 +200,10 @@ class PaymentProvider(models.Model):
         error_code = payload.get('error') or ''
         message = payload.get('message') or ''
 
-        # A declined refund comes back as `{"success": false, "data": {"error_message": ...}}`
-        # with no top-level message, so the reason lives one level down.
         data = payload.get('data')
         if not message and isinstance(data, dict):
             message = data.get('error_message') or ''
 
-        # Field-level validation errors carry the detail the merchant needs.
         details = payload.get('details') or []
         if isinstance(details, list):
             fields_msg = '; '.join(
@@ -211,8 +217,6 @@ class PaymentProvider(models.Model):
         if error_code in const.ERROR_MESSAGES:
             message = f'{const.ERROR_MESSAGES[error_code]} {message}'.strip()
 
-        # OMPAY stamps failures with a request id; quoting it turns a support
-        # ticket into a one-lookup question.
         if request_id := payload.get('requestId'):
             message = f'{message} [OMPAY request {request_id}]'.strip()
 

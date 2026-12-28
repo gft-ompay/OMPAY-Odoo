@@ -138,6 +138,7 @@ dashboard and settle it in Odoo by hand.
 |---|---|
 | OMPAY missing at checkout | Not **Published** (only customers are affected; staff still see it), a restriction on the **Restrictions** tab (minimum or maximum amount, currency, country), or the **Card** payment method switched off on the **Payment Methods** tab. Merchant Hosted without the PCI acknowledgement cannot be saved |
 | "OMPAY rejected the API key or secret" | Empty or wrong credentials, or credentials that do not match the mode — sandbox keys while **Live** is unticked, production keys when it is ticked |
+| Refund stays **Pending** | OMPAY did not confirm it in time. It updates by itself, so do not refund again. Behind a reverse proxy, allow a request 120 seconds (`proxy_read_timeout` in nginx) |
 | `402` on payment | The flow or the card's BIN range is not enabled on your OMPAY account |
 | After paying, the customer lands on a page that does not load | The address OMPAY sends customers back to is built from the `web.base.url` system parameter (Settings → Technical → Parameters → System Parameters). It must be the public address customers use, with `https://` in production |
 | "This payment can no longer be submitted" on the card form | The card form (Merchant Hosted) takes one payment per checkout. Go back to the invoice and start the payment again; if you were taken to a bank page already, finish there |

@@ -1,10 +1,4 @@
-/**
- * OMPAY payment form handling.
- *
- * Bank Hosted needs nothing here: Odoo's default redirect flow submits the form
- * built by the `redirect_form` template. Merchant Hosted collects the card in the
- * inline form and hands it to the server, which calls the OMPAY API.
- */
+/** OMPAY payment form handling. */
 
 import { patch } from '@web/core/utils/patch';
 import { rpc, RPCError } from '@web/core/network/rpc';
@@ -12,16 +6,7 @@ import { _t } from '@web/core/l10n/translation';
 
 import { PaymentForm } from '@payment/interactions/payment_form';
 
-/**
- * Keep the digits of what was typed, whatever the keyboard.
- *
- * Digits typed on an Arabic keyboard (U+0660-0669 and U+06F0-06F9) are turned into 0-9 first;
- * otherwise a plain "anything but 0-9" filter would erase them as they are entered. Both ranges
- * end in the value of the digit, so the last hexadecimal figure of the character is the digit.
- *
- * @param {string} text - What the customer typed.
- * @return {string} Only the characters 0-9.
- */
+/** Keep the digits of what was typed, whatever the keyboard. */
 const onlyDigits = text => text
     .replace(/[٠-٩۰-۹]/g, char => String(char.charCodeAt(0) & 0xF))
     .replace(/\D/g, '');
@@ -30,20 +15,7 @@ patch(PaymentForm.prototype, {
 
     // #=== DOM MANIPULATION ===#
 
-    /**
-     * Switch to the direct flow when OMPAY is configured for Merchant Hosted.
-     *
-     * The inline form is only rendered for Merchant Hosted, so its presence is
-     * what distinguishes the two flows on the client.
-     *
-     * @override method from @payment/interactions/payment_form
-     * @param {number} providerId - The id of the selected payment option's provider.
-     * @param {string} providerCode - The code of the selected payment option's provider.
-     * @param {number} paymentOptionId - The id of the selected payment option.
-     * @param {string} paymentMethodCode - The code of the selected payment method, if any.
-     * @param {string} flow - The online payment flow of the selected payment option.
-     * @return {void}
-     */
+    /** Switch to the direct flow when OMPAY is configured for Merchant Hosted. */
     async _prepareInlineForm(providerId, providerCode, paymentOptionId, paymentMethodCode, flow) {
         if (providerCode !== 'ompay') {
             await super._prepareInlineForm(...arguments);
@@ -55,19 +27,14 @@ patch(PaymentForm.prototype, {
 
         const inlineForm = document.getElementById(`o_ompay_inline_form_${providerId}`);
         if (!inlineForm) {
-            return;  // Bank Hosted: let Odoo run its standard redirect flow.
+            return;
         }
 
         this._ompayBindInputFormatting(providerId);
         this._setPaymentFlow('direct');
     },
 
-    /**
-     * Format the card number and expiry as the customer types.
-     *
-     * @param {number} providerId - The id of the selected payment option's provider.
-     * @return {void}
-     */
+    /** Format the card number and expiry as the customer types. */
     _ompayBindInputFormatting(providerId) {
         const numberInput = document.getElementById(`o_ompay_card_number_${providerId}`);
         const expiryInput = document.getElementById(`o_ompay_card_expiry_${providerId}`);
@@ -101,20 +68,7 @@ patch(PaymentForm.prototype, {
 
     // #=== PAYMENT FLOW ===#
 
-    /**
-     * Check the card before Odoo creates a transaction for it.
-     *
-     * Odoo creates the transaction first and only then hands over to `_processDirectFlow`, so a
-     * card that is incomplete would leave a transaction nobody can pay, and a note on the invoice,
-     * for every click on Pay. Checking here leaves nothing behind.
-     *
-     * @override method from @payment/interactions/payment_form
-     * @param {string} providerCode - The code of the selected payment option's provider.
-     * @param {number} paymentOptionId - The id of the selected payment option.
-     * @param {string} paymentMethodCode - The code of the selected payment method, if any.
-     * @param {string} flow - The payment flow of the selected payment option.
-     * @return {void}
-     */
+    /** Check the card before Odoo creates a transaction for it. */
     async _initiatePaymentFlow(providerCode, paymentOptionId, paymentMethodCode, flow) {
         if (providerCode === 'ompay' && flow === 'direct'
                 && !this._ompayCollectCard(this.paymentContext.providerId)) {
@@ -124,11 +78,7 @@ patch(PaymentForm.prototype, {
         await super._initiatePaymentFlow(...arguments);
     },
 
-    /**
-     * Tell the customer the card details are not complete and let them try again.
-     *
-     * @return {void}
-     */
+    /** Tell the customer the card details are not complete and let them try again. */
     _ompayShowIncompleteCard() {
         this._displayErrorDialog(
             _t("Incomplete card details"),
@@ -137,19 +87,7 @@ patch(PaymentForm.prototype, {
         this._enableButton();
     },
 
-    /**
-     * Send the collected card to the server, then follow OMPAY's instruction.
-     *
-     * OMPAY answers with an OTP page to visit when 3-D Secure is required, and
-     * otherwise the server confirms the outcome before replying.
-     *
-     * @override method from @payment/interactions/payment_form
-     * @param {string} providerCode - The code of the selected payment option's provider.
-     * @param {number} paymentOptionId - The id of the selected payment option.
-     * @param {string} paymentMethodCode - The code of the selected payment method, if any.
-     * @param {object} processingValues - The processing values of the transaction.
-     * @return {void}
-     */
+    /** Send the collected card to the server, then follow OMPAY's instruction. */
     async _processDirectFlow(providerCode, paymentOptionId, paymentMethodCode, processingValues) {
         if (providerCode !== 'ompay') {
             await super._processDirectFlow(...arguments);
@@ -158,7 +96,7 @@ patch(PaymentForm.prototype, {
 
         const providerId = processingValues.provider_id;
         const card = this._ompayCollectCard(providerId);
-        if (!card) {  // Already checked before the transaction was created; the form has not changed.
+        if (!card) {
             this._ompayShowIncompleteCard();
             return;
         }
@@ -180,12 +118,7 @@ patch(PaymentForm.prototype, {
         }
     },
 
-    /**
-     * Read and validate the card fields.
-     *
-     * @param {number} providerId - The id of the selected payment option's provider.
-     * @return {object|null} The card details, or null when they are incomplete.
-     */
+    /** Read and validate the card fields. */
     _ompayCollectCard(providerId) {
         const value = id => (document.getElementById(id)?.value || '').trim();
 
@@ -207,11 +140,7 @@ patch(PaymentForm.prototype, {
         };
     },
 
-    /**
-     * Collect the browser characteristics 3-D Secure 2 requires.
-     *
-     * @return {object} The browser fingerprint.
-     */
+    /** Collect the browser characteristics 3-D Secure 2 requires. */
     _ompayCollectBrowserData() {
         return {
             userAgent: navigator.userAgent,

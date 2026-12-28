@@ -13,8 +13,6 @@ from odoo.addons.ompay_tp_plugin import const
 
 _logger = get_payment_logger(__name__, const.SENSITIVE_KEYS)
 
-# Digits typed on an Arabic keyboard (U+0660-0669 and U+06F0-06F9) read as 0-9. Both ranges end in
-# the value of the digit, so the last hexadecimal figure of the code point is the digit itself.
 ARABIC_DIGITS = {
     code: str(code % 16) for code in (*range(0x660, 0x66A), *range(0x6F0, 0x6FA))
 }
@@ -22,13 +20,7 @@ ASCII_DIGITS = '0123456789'
 
 
 def only_digits(value):
-    """Return the ASCII digits of a value, however they were typed.
-
-    `str.isdigit()` would let digits of any script through; OMPAY expects 0-9.
-
-    :param value: What the browser sent.
-    :rtype: str
-    """
+    """Return the ASCII digits of a value."""
     return ''.join(c for c in str(value or '').translate(ARABIC_DIGITS) if c in ASCII_DIGITS)
 
 
@@ -38,21 +30,10 @@ class OMPayController(http.Controller):
 
     @http.route(_return_url, type='http', auth='public', methods=['GET'])
     def ompay_return_from_checkout(self, **data):
-        """Process the customer's return from an OMPAY-hosted page.
-
-        OMPAY appends `transaction_id` and `reference_number` to the return URL and
-        nothing else. A status sitting in the query string is visible to — and
-        forgeable by — the customer, so the query string is used only to identify
-        which transaction to ask about. The outcome is always resolved by a
-        server-to-server status inquiry.
-
-        :param dict data: The query string parameters appended by OMPAY.
-        """
+        """Process the customer's return from an OMPAY page."""
         _logger.info("Handling redirection from OMPAY with data:\n%s", pprint.pformat(data))
 
         tx_sudo = request.env['payment.transaction'].sudo()._search_by_reference('ompay', data)
-        # A refund or a finished payment has nothing left to learn from OMPAY, and only a payment
-        # OMPAY has given an identifier has something to confirm here.
         if (
             not tx_sudo
             or not tx_sudo.provider_reference
@@ -64,28 +45,18 @@ class OMPayController(http.Controller):
         try:
             payment_data = tx_sudo._ompay_fetch_payment_data()
         except ValidationError:
-            # Leave the transaction pending; the polling cron will resolve it.
             _logger.warning(
                 "Could not confirm OMPAY transaction %s on return.", tx_sudo.reference
             )
             return request.redirect('/payment/status')
 
-        # Odoo 20 records the data and processes it right after, in its processing job; the
-        # status page the customer lands on waits for that to finish.
         if tx_sudo._ompay_has_news(payment_data):
             tx_sudo._record(payment_data)
         return request.redirect('/payment/status')
 
     @http.route(_merchant_hosted_url, type='jsonrpc', auth='public')
     def ompay_merchant_hosted_payment(self, reference, card, browser=None):
-        """Submit a card collected by the inline form to OMPAY.
-
-        :param str reference: The reference of the transaction being paid.
-        :param dict card: The card details collected by the inline form.
-        :param dict browser: The 3-D Secure 2 browser fingerprint.
-        :return: The URL to send the customer to next.
-        :rtype: dict
-        """
+        """Submit a card collected by the inline form to OMPAY."""
         tx_sudo = self._get_checkout_transaction(reference)
 
         card = self._sanitize_card(card)
@@ -94,9 +65,6 @@ class OMPayController(http.Controller):
                 "Please enter your full card number, expiry date and security code."
             ))
 
-        # 3-D Secure 2 needs the cardholder's IP address as the server sees it, which the browser
-        # cannot know about itself, so whatever the browser sent for it is replaced. OMPAY warns
-        # that leaving it out can make the authentication fail.
         browser = self._sanitize_browser(browser)
         browser['ip'] = request.httprequest.remote_addr
 
@@ -104,13 +72,7 @@ class OMPayController(http.Controller):
 
     @staticmethod
     def _get_checkout_transaction(reference):
-        """Return the transaction of the current checkout, or refuse.
-
-        :param str reference: The reference of the transaction, as sent by the browser.
-        :return: The transaction, in sudo mode.
-        :rtype: payment.transaction
-        :raise ValidationError: If the payment cannot be submitted.
-        """
+        """Return the transaction of the current checkout, or refuse."""
         refusal = ValidationError(_(
             "This payment can no longer be submitted. Please go back and start the payment again."
         ))
@@ -129,20 +91,12 @@ class OMPayController(http.Controller):
             or tx_sudo.payment_data_ids
         ):
             raise refusal
-        tx_sudo._ensure_provider_is_active()  # An archived provider takes no payments.
+        tx_sudo._ensure_provider_is_active()
         return tx_sudo
 
     @staticmethod
     def _sanitize_card(card):
-        """Strip the card payload down to the fields OMPAY expects.
-
-        Anything else the browser sent is dropped rather than forwarded, and a field that does not
-        look right is left out, so the caller can tell the card is incomplete.
-
-        :param dict card: The raw card details from the inline form.
-        :return: The sanitized card details.
-        :rtype: dict
-        """
+        """Keep the card fields OMPAY expects."""
         if not isinstance(card, dict):
             return {}
         sanitized = {}
@@ -162,12 +116,7 @@ class OMPayController(http.Controller):
 
     @staticmethod
     def _sanitize_browser(browser):
-        """Keep the 3-D Secure 2 browser fields the checkout script collects, and nothing else.
-
-        :param dict browser: The raw browser data from the inline form.
-        :return: The sanitized browser data, without the cardholder's address.
-        :rtype: dict
-        """
+        """Keep the browser fields OMPAY expects."""
         if not isinstance(browser, dict):
             return {}
         sanitized = {}

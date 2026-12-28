@@ -1,5 +1,7 @@
 from unittest.mock import patch
 
+import requests
+
 from odoo.exceptions import ValidationError
 from odoo.tests import tagged
 from odoo.tools import mute_logger
@@ -16,11 +18,9 @@ class TestPaymentTransaction(OmpayCommon):
         return self.env.registry['payment.transaction']
 
     def _apply(self, tx, payment_data):
-        """Apply payment data the way the processing job does."""
         tx.with_context(payment_safe_write=True)._process(payment_data)
 
     def _recorded(self, tx):
-        """The payloads queued for `tx`, oldest first."""
         return self.env['payment.data'].search([('transaction_id', '=', tx.id)]).mapped('payload')
 
     # === Starting a payment === #
@@ -77,7 +77,7 @@ class TestPaymentTransaction(OmpayCommon):
         tx = self._create_transaction('redirect')
         answer = fake_response({'success': True, 'data': self._inquiry(tx)})
         with patch('requests.request', return_value=answer) as request:
-            tx._ompay_fetch_payment_data()  # OMPAY's own identifier is not known yet
+            tx._ompay_fetch_payment_data()
             self._update_transaction(tx, provider_reference='T-1')
             tx._ompay_fetch_payment_data()
         by_reference, by_identifier = request.call_args_list
@@ -103,7 +103,6 @@ class TestPaymentTransaction(OmpayCommon):
     def test_a_card_without_3d_secure_is_confirmed_before_it_is_trusted(self):
         self._disable_process_patcher()
         tx = self._create_transaction('direct')
-        # The creation answer is not what settles the payment: the inquiry is.
         created = {'transaction_id': self.transaction_id, 'status': 'SUCCESSFUL', 'amount': 1.0}
         confirmed = self._inquiry(tx, status='FAILED', error_message="Declined by the bank")
         with (
@@ -136,7 +135,6 @@ class TestPaymentTransaction(OmpayCommon):
         self.assertEqual(tx.state, 'pending', "the polling job takes it from here")
 
     def test_a_card_whose_answer_was_lost_is_not_forgotten(self):
-        """The request may have reached OMPAY and charged the card: ask before saying it failed."""
         self._disable_process_patcher()
         tx = self._create_transaction('direct')
         lost = ValidationError("Could not establish the connection to the payment provider.")
@@ -155,7 +153,6 @@ class TestPaymentTransaction(OmpayCommon):
 
     @mute_logger('odoo.addons.payment.models.payment_provider')
     def test_a_card_that_never_reached_ompay_can_be_tried_again(self):
-        """For a payment it has never seen, OMPAY answers an inquiry with 404 TRANSACTION_NOT_FOUND."""
         tx = self._create_transaction('direct')
         rejected = ValidationError("Could not establish the connection to the payment provider.")
         unknown = fake_response({
@@ -229,7 +226,6 @@ class TestPaymentTransaction(OmpayCommon):
         self.assertIn("Insufficient funds", tx.state_message)
 
     def test_an_unconfirmed_failure_can_still_turn_into_a_success(self):
-        """OMPAY may confirm a payment its own timeout had closed: it must not be written off."""
         self._disable_process_patcher()
         tx = self._create_transaction('redirect')
         self._apply(tx, self._inquiry(tx, status='FAILED', outcome_unconfirmed=True))
@@ -238,7 +234,6 @@ class TestPaymentTransaction(OmpayCommon):
         self.assertEqual(tx.state, 'done')
 
     def test_a_payment_already_pending_gets_the_note_when_ompay_holds_it(self):
-        """The usual order: still processing when the customer comes back, closed by OMPAY later."""
         self._disable_process_patcher()
         tx = self._create_transaction('redirect')
         self._apply(tx, self._inquiry(tx, status='PROCESSING'))
@@ -317,51 +312,100 @@ class TestPaymentTransaction(OmpayCommon):
         tx = self._create_transaction('redirect', provider_reference=self.transaction_id)
         return self._update_transaction(tx, state='done')
 
-    def test_a_refund_is_sent_then_applied_by_the_processing_job(self):
-        self._disable_process_patcher()
-        source = self._paid_transaction()
-        answer = {
-            'refunded': True, 'refund_status': 'SUCCESSFUL', 'refund_transaction_id': 'R1',
-            'refund_amount': 5.0, 'refundable_remaining': 10.75,
-        }
-        with patch.object(self.Transaction, '_send_api_request', autospec=True,
-                          return_value=answer) as send:
-            refund = source._refund(amount_to_refund=5.0)
-        _tx, method, endpoint = send.call_args.args
-        self.assertEqual((method, endpoint), ('POST', '/transactions/ompay-tx-1/refund'))
-        self.assertEqual(send.call_args.kwargs['json'], {'amount': 5.0}, "OMPAY wants it positive")
-        self.assertEqual(refund.state, 'draft', "the answer is queued, not applied on the spot")
+    def _refunds(self, *refunds):
+        return fake_response(
+            {'success': True, 'data': {'refund_summary': {'refunds': list(refunds)}}})
 
-        self._run_processing()
-        refund.invalidate_recordset()
-        self.assertEqual(refund.state, 'done')
-        self.assertEqual(refund.provider_reference, 'R1')
+    def _listed(self, refund_id, status='SUCCESSFUL'):
+        return {'id': refund_id, 'transaction_type': 'REFUND', 'amount': 5.0, 'status': status}
 
-    def test_a_declined_refund_shows_the_reason(self):
-        self._disable_process_patcher()
-        source = self._paid_transaction()
-        answer = {
-            'refunded': False, 'refund_status': 'FAILED',
-            'error_message': "Not refundable on the day of purchase",
-        }
-        with patch.object(self.Transaction, '_send_api_request', autospec=True, return_value=answer):
+    def _refunded(self, status=200, refund_status='SUCCESSFUL', **values):
+        done = refund_status == 'SUCCESSFUL'
+        return fake_response({'success': done, 'data': dict({
+            'refunded': done, 'refund_status': refund_status, 'refund_transaction_id': 'R1',
+            'refund_amount': 5.0,
+        }, **values)}, status)
+
+    def _refund_with(self, answer, *listed, source=None):
+        source = source or self._paid_transaction()
+        with patch('requests.request', side_effect=[self._refunds(*listed), answer]) as request:
             refund = source._refund(amount_to_refund=5.0)
         self._run_processing()
         refund.invalidate_recordset()
+        return refund, request
+
+    def _poll_refunds(self, *listed):
+        with patch('requests.request', return_value=self._refunds(*listed)):
+            self._run_polling_job()
+        self._run_processing()
+
+    def test_a_refund_waits_for_the_bank_then_is_applied(self):
+        self._disable_process_patcher()
+        refund, request = self._refund_with(self._refunded(refundable_remaining=10.75))
+        self.assertEqual((refund.state, refund.provider_reference), ('done', 'R1'))
+        sent = request.call_args_list[1]
+        self.assertEqual(sent.args, (
+            'POST',
+            'https://api.sandbox.truepay.ompay.om/api/v1/transactions/ompay-tx-1/refund'))
+        self.assertEqual(sent.kwargs['json'], {'amount': 5.0}, "OMPAY wants it positive")
+        self.assertEqual(sent.kwargs['timeout'], const.REFUND_TIMEOUT)
+
+    @mute_logger('odoo.addons.payment.models.payment_provider')
+    def test_a_refused_refund_shows_the_reason(self):
+        self._disable_process_patcher()
+        refund, _request = self._refund_with(self._refunded(
+            422, 'FAILED', error_message="Not refundable on the day of purchase"))
         self.assertEqual(refund.state, 'error')
         self.assertIn("Not refundable", refund.state_message)
 
-    def test_a_refund_rejected_by_the_api_ends_in_error(self):
+    def test_a_refund_with_no_answer_is_pending_and_no_other_is_sent(self):
+        self._disable_process_patcher()
         source = self._paid_transaction()
-        with patch.object(self.Transaction, '_send_api_request', autospec=True,
-                          side_effect=ValidationError("The payment provider rejected the request.")):
-            refund = source._refund(amount_to_refund=5.0)
+        refund, _request = self._refund_with(
+            requests.exceptions.ReadTimeout(), source=source)
+        self.assertEqual(refund.state, 'pending')
+        with patch('requests.request') as request:
+            second = source._refund(amount_to_refund=5.0)
+        request.assert_not_called()
+        self.assertEqual(second.state, 'error')
+
+    @mute_logger('odoo.addons.payment.models.payment_provider')
+    def test_a_refund_with_no_answer_is_settled_from_ompays_records(self):
+        self._disable_process_patcher()
+        older = self._listed('older')
+        refund, _request = self._refund_with(fake_response({}, 502), older)
+        self.assertEqual(refund.state, 'pending')
+        for listed in ((older,), (older, self._listed('ours', status='PENDING'))):
+            self._poll_refunds(*listed)
+            refund.invalidate_recordset()
+            self.assertEqual(refund.state, 'pending')
+        self._poll_refunds(older, self._listed('ours'))
+        refund.invalidate_recordset()
+        self.assertEqual((refund.state, refund.provider_reference), ('done', 'ours'))
+
+    def test_a_refund_ompay_never_received_can_be_sent_again(self):
+        self._disable_process_patcher()
+        source = self._paid_transaction()
+        refund, _request = self._refund_with(
+            requests.exceptions.ConnectionError(), source=source)
+        self._age(refund, 1)
+        self._poll_refunds()
+        refund.invalidate_recordset()
         self.assertEqual(refund.state, 'error')
+        again, _request = self._refund_with(self._refunded(), source=source)
+        self.assertEqual(again.state, 'done')
+
+    @mute_logger('odoo.addons.payment.models.payment_provider')
+    def test_no_refund_is_sent_when_ompay_cannot_be_asked_first(self):
+        source = self._paid_transaction()
+        with patch('requests.request',
+                   side_effect=[requests.exceptions.ConnectionError()]) as request:
+            refund = source._refund(amount_to_refund=5.0)
+        self.assertEqual((request.call_count, refund.state), (1, 'error'))
 
     # === Polling === #
 
     def _poll(self, answers):
-        """Run the polling job with OMPAY's `answers` (by reference); return the references asked."""
         asked = []
 
         def fetch(tx):
@@ -383,7 +427,7 @@ class TestPaymentTransaction(OmpayCommon):
         in_review = self._update_transaction(
             self._create_transaction('redirect', reference='ompay-review', provider_reference='T-review'),
             state='pending')
-        self._create_transaction('redirect', reference='ompay-never-sent')  # never reached OMPAY
+        self._create_transaction('redirect', reference='ompay-never-sent')
         asked = self._poll({
             'ompay-paid': self._inquiry(paid, status='SUCCESSFUL'),
             'ompay-open': self._inquiry(open_, status='PROCESSING'),
@@ -415,7 +459,6 @@ class TestPaymentTransaction(OmpayCommon):
         self.assertFalse(self._recorded(tx), "nothing new to say, nothing recorded")
 
     def test_a_pending_card_payment_without_an_ompay_identifier_is_asked_about_by_reference(self):
-        """A card whose answer was lost: OMPAY may know it though Odoo never learnt its identifier."""
         self._disable_process_patcher()
         tx = self._update_transaction(
             self._create_transaction('direct', reference='ompay-lost'), state='pending')
@@ -439,9 +482,8 @@ class TestPaymentTransaction(OmpayCommon):
         self.assertEqual(tx.state, 'error')
 
     def test_the_polling_job_stops_asking_after_a_while(self):
-        """A customer who walked away is forgotten after a week; a held payment much later."""
         self._disable_process_patcher()
-        cases = [  # (name, state, days old, asked about)
+        cases = [
             ('abandoned-6', 'draft', 6, True),
             ('abandoned-8', 'draft', 8, False),
             ('held-59', 'pending', 59, True),
@@ -472,7 +514,6 @@ class TestPaymentTransaction(OmpayCommon):
 
     @mute_logger('odoo.addons.ompay_tp_plugin.models.payment_transaction')
     def test_an_answer_that_cannot_be_read_does_not_stop_the_sweep_either(self):
-        """Not every failure is a `ValidationError`: a reply that is not JSON, say."""
         self._disable_process_patcher()
         first = self._create_transaction('redirect', reference='ompay-first', provider_reference='T-1')
         second = self._create_transaction('redirect', reference='ompay-second', provider_reference='T-2')

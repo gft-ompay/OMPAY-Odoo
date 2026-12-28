@@ -38,7 +38,6 @@ class TestControllers(PaymentHttpCommon, OmpayCommon):
         declined = self._inquiry(tx, status='FAILED', error_message="Declined")
         with patch.object(self.Transaction, '_ompay_fetch_payment_data', autospec=True,
                           return_value=declined):
-            # The customer edits the address bar to claim success.
             response = self.url_open(self._return_url(tx, status='SUCCESSFUL'), allow_redirects=False)
         self.assertIn('/payment/status', response.headers['Location'])
         self._run_processing()
@@ -67,7 +66,6 @@ class TestControllers(PaymentHttpCommon, OmpayCommon):
                                      provider_reference=self.transaction_id), state='cancel')
         for tx in (paid, refund, reversed_):
             with self.subTest(reference=tx.reference):
-                # (Answering like OMPAY, so that a call that does happen fails the test cleanly.)
                 with patch.object(self.Transaction, '_ompay_fetch_payment_data', autospec=True,
                                   return_value=self._inquiry(tx, status='SUCCESSFUL')) as fetch:
                     response = self.url_open(self._return_url(tx), allow_redirects=False)
@@ -83,7 +81,6 @@ class TestControllers(PaymentHttpCommon, OmpayCommon):
         fetch.assert_not_called()
 
     def test_a_return_that_changes_nothing_is_not_recorded(self):
-        """The customer reloading the page while OMPAY is still working adds nothing to process."""
         tx = self._update_transaction(
             self._create_transaction('redirect', provider_reference=self.transaction_id),
             state='pending')
@@ -98,35 +95,23 @@ class TestControllers(PaymentHttpCommon, OmpayCommon):
         self.provider.write({'ompay_flow': 'merchant_hosted', 'ompay_pci_ack': True})
 
     def _start_checkout(self, flow='direct'):
-        """Create a transaction the way the payment form does, in this browser's session."""
-        self.provider.is_published = True  # An anonymous visitor only sees published providers.
+        self.provider.is_published = True
         values = self._prepare_transaction_values(self.payment_method_id, None, flow)
         processing_values = self._portal_transaction(**values)
         return self.env['payment.transaction'].search(
             [('reference', '=', processing_values['reference'])])
 
     def _forbid_card_submission(self):
-        """Stand in for OMPAY in a test where no card may be sent.
-
-        The stand-in answers like OMPAY would, so a card that does get through makes the test fail
-        on `assert_not_called()`; an unconfigured mock would answer with something the route chokes
-        on, and the test would hang instead of failing.
-        """
         return patch.object(
             self.Transaction, '_ompay_create_payment', autospec=True,
             return_value={'transaction_id': 'T-forbidden', 'status': 'PROCESSING',
                           'redirect_url': 'https://pay.example/forbidden'})
 
     def _submit_card(self, tx, **params):
-        """Send a card for `tx` the way the checkout script does; return the route's result."""
         return self.make_jsonrpc_request(
             CARD_ROUTE, dict({'reference': tx.reference, 'card': self._card()}, **params))
 
     def _refusal_of(self, reference, **params):
-        """Send a card and return the message of the error the route answers with.
-
-        (`make_jsonrpc_request` only keeps the name of the exception, not what it says.)
-        """
         params.setdefault('card', self._card())
         response = self.opener.post(self._build_url(CARD_ROUTE), json={
             'id': 0, 'jsonrpc': '2.0', 'method': 'call',
@@ -184,7 +169,7 @@ class TestControllers(PaymentHttpCommon, OmpayCommon):
     @mute_logger('odoo.http')
     def test_refusals(self):
         self._merchant_hosted()
-        stranger_tx = self._create_transaction('direct')  # not created by this browser's checkout
+        stranger_tx = self._create_transaction('direct')
         mine = self._start_checkout()
         with self._forbid_card_submission() as create:
             messages = {
@@ -210,7 +195,7 @@ class TestControllers(PaymentHttpCommon, OmpayCommon):
 
     @mute_logger('odoo.http')
     def test_merchant_hosted_is_refused_while_bank_hosted_is_selected(self):
-        tx = self._start_checkout()  # the provider is Bank Hosted
+        tx = self._start_checkout()
         with self._forbid_card_submission() as create:
             message = self._refusal_of(tx.reference)
         create.assert_not_called()
@@ -231,7 +216,6 @@ class TestControllers(PaymentHttpCommon, OmpayCommon):
 
     @mute_logger('odoo.http')
     def test_a_payment_whose_answer_is_waiting_to_be_processed_is_refused(self):
-        """Until the processing job has run the transaction is still draft: the queue shows it."""
         self._merchant_hosted()
         tx = self._start_checkout()
         tx._record(self._inquiry(tx, status='PROCESSING'))
@@ -265,16 +249,14 @@ class TestControllers(PaymentHttpCommon, OmpayCommon):
 
     def test_the_card_is_cleaned_before_it_is_forwarded(self):
         clean = OMPayController._sanitize_card
-        arabic = '٤١١١ ١١١١ ١١١١ ١١١١'  # Eastern Arabic-Indic digits
-        persian = '۱۲'                    # Extended Arabic-Indic digits
+        arabic = '٤١١١ ١١١١ ١١١١ ١١١١'
+        persian = '۱۲'
         self.assertEqual(
             clean({'number': arabic, 'exp_month': persian, 'exp_year': '٢٠٣٠', 'cvv': '١٢٣'}),
             {'number': '4111111111111111', 'exp_month': '12', 'exp_year': '2030', 'cvv': '123'})
         self.assertEqual(clean(self._card(exp_month='3'))['exp_month'], '03')
-        # Digits of other scripts and symbols are not digits to OMPAY.
         self.assertNotIn('number', clean(self._card(number='４１１１１１１１１１１１１１１１')))
         self.assertNotIn('cvv', clean(self._card(cvv='²³¹')))
-        # Too long, wrong type, control characters.
         self.assertNotIn('number', clean(self._card(number='1' * 20)))
         self.assertEqual(clean(self._card(holder_name='A' * 200))['holder_name'], 'A' * 60)
         self.assertEqual(clean(self._card(holder_name='Sa\x00ra\n'))['holder_name'], 'Sara')

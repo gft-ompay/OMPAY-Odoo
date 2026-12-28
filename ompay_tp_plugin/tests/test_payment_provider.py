@@ -35,7 +35,6 @@ class TestPaymentProvider(OmpayCommon):
         self.assertEqual(self.provider.support_refund, 'partial')
 
     def test_ompay_is_not_published_without_its_credentials(self):
-        """Odoo only asks for them on a live provider, but a published one with none fails at checkout."""
         for missing in ({'ompay_api_key': False}, {'ompay_api_secret': False}):
             with self.subTest(missing=missing):
                 self.provider.write(dict(missing, is_published=False))
@@ -117,21 +116,18 @@ class TestPaymentProvider(OmpayCommon):
             request.call_args.kwargs['json']['card'], card, "only the log is redacted, not the call")
 
     def test_a_copy_of_a_merchant_hosted_provider_starts_bank_hosted(self):
-        """Odoo copies the providers when it creates a company: the copy must be valid as it is."""
         self.provider.write({'ompay_flow': 'merchant_hosted', 'ompay_pci_ack': True})
         copy = self.provider.copy({'name': "OMPAY (copy)"})
         self.assertEqual(copy.ompay_flow, 'bank_hosted')
         self.assertFalse(copy.ompay_pci_ack)
 
     def test_not_found_has_its_own_message(self):
-        """The Merchant Hosted route recognises it in the error text to tell "never received"."""
         message = self.provider._parse_response_error(fake_response({
             'success': False, 'error': 'TRANSACTION_NOT_FOUND', 'message': "Unknown id/reference",
         }, 404))
         self.assertIn(const.ERROR_MESSAGES['TRANSACTION_NOT_FOUND'], message)
 
     def test_the_card_form_is_shown_for_merchant_hosted_only(self):
-        """The checkout script reads the presence of this element as "Merchant Hosted"."""
         def render():
             return str(self.env['ir.qweb']._render('ompay_tp_plugin.inline_form', {
                 'provider_sudo': self.provider, 'provider_id': self.provider.id,

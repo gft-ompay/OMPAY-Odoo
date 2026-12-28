@@ -1,11 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo noupdate="1">
 
-    <!--
-        In Odoo 20 a payment method belongs to one provider, so OMPAY declares its own card
-        method instead of linking the shared one of earlier versions. The card brand is chosen
-        by OMPAY from the card number, so there is nothing to configure here.
-    -->
     <record id="payment_method_card" model="payment.method">
         <field name="name">Card</field>
         <field name="code">card</field>
