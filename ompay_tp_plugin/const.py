@@ -67,6 +67,14 @@ DEFAULT_PAYMENT_METHOD_CODES = (
     'card',
 )
 
+# How long the polling job keeps asking about a payment, counted from its creation. A checkout the
+# customer walked away from is abandoned after a week; a payment left pending (one OMPAY is
+# reviewing, say) has no deadline on OMPAY's side, so it is followed for much longer.
+POLL_ABANDONED_AFTER_DAYS = 7
+POLL_PENDING_FOR_DAYS = 60
+# This long after a payment was created, OMPAY answering that it has no such payment is final.
+POLL_NOT_RECEIVED_AFTER_HOURS = 1
+
 # Error codes returned by the API that deserve a clearer message than the raw
 # one, because the merchant (not the shopper) needs to act on them.
 ERROR_MESSAGES = {
@@ -76,6 +84,11 @@ ERROR_MESSAGES = {
     ),
     'DUPLICATE_ENTRY': (
         "A transaction with this reference already exists at OMPAY."
+    ),
+    # Also how a lost answer is told apart: these messages are not translated, so the module
+    # recognises this sentence to know that OMPAY never received a payment.
+    'TRANSACTION_NOT_FOUND': (
+        "OMPAY has no payment with this reference."
     ),
     'INVALID_CREDENTIALS': (
         "OMPAY rejected the API key or secret. Check that the credentials match the"

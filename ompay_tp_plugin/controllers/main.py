@@ -6,6 +6,7 @@ from odoo import _, http
 from odoo.exceptions import ValidationError
 from odoo.http import request
 
+from odoo.addons.payment.controllers.post_processing import PaymentPostProcessing
 from odoo.addons.payment.logging import get_payment_logger
 from odoo.addons.ompay_tp_plugin import const
 
@@ -32,7 +33,8 @@ class OMPayController(http.Controller):
         _logger.info("Handling redirection from OMPAY with data:\n%s", pprint.pformat(data))
 
         tx_sudo = request.env['payment.transaction'].sudo()._search_by_reference('ompay', data)
-        if not tx_sudo:
+        # Only a payment OMPAY has given an identifier has something to confirm here.
+        if not tx_sudo or not tx_sudo.provider_reference:
             return request.redirect('/payment/status')
 
         try:
@@ -57,23 +59,22 @@ class OMPayController(http.Controller):
         :return: The URL to send the customer to next.
         :rtype: dict
         """
-        tx_sudo = request.env['payment.transaction'].sudo()._search_by_reference(
-            'ompay', {'reference_number': reference}
-        )
-        if not tx_sudo:
-            raise ValidationError(_("No transaction found matching reference %s.", reference))
+        tx_sudo = self._get_checkout_transaction(reference)
 
-        if tx_sudo.provider_id.ompay_flow != 'merchant_hosted':
-            raise ValidationError(_("The Merchant Hosted flow is not enabled."))
-
-        # Refuse to charge a transaction that has already moved on, so a replayed
-        # request cannot produce a second payment.
-        if tx_sudo.state != 'draft':
-            raise ValidationError(_("This payment has already been submitted."))
-
-        payment_data = tx_sudo._ompay_create_payment(
-            card=self._sanitize_card(card), browser=browser or {}
-        )
+        # 3-D Secure 2 asks for the cardholder's address. The server takes it from the
+        # connection and ignores whatever the browser claims.
+        browser = {
+            **(browser if isinstance(browser, dict) else {}),
+            'ip': request.httprequest.remote_addr,
+        }
+        try:
+            payment_data = tx_sudo._ompay_create_payment(
+                card=self._sanitize_card(card), browser=browser
+            )
+        except ValidationError as creation_error:
+            # OMPAY may have charged the card although its answer never came back.
+            tx_sudo._process('ompay', tx_sudo._ompay_recover_after_failed_creation(creation_error))
+            return {'redirect_url': '/payment/status'}
 
         # 3-D Secure: the customer finishes on an OMPAY-hosted OTP page.
         if payment_data.get('redirect_url'):
@@ -87,6 +88,35 @@ class OMPayController(http.Controller):
 
         tx_sudo._process('ompay', confirmed_data)
         return {'redirect_url': '/payment/status'}
+
+    @staticmethod
+    def _get_checkout_transaction(reference):
+        """Return the transaction of the current checkout, or refuse.
+
+        :param str reference: The reference of the transaction, as sent by the browser.
+        :return: The transaction, in sudo mode.
+        :rtype: payment.transaction
+        :raise ValidationError: If the payment cannot be submitted.
+        """
+        refusal = ValidationError(_(
+            "This payment can no longer be submitted. Please go back and start the payment again."
+        ))
+        if not isinstance(reference, str):
+            raise refusal
+        tx_sudo = request.env['payment.transaction'].sudo().search([
+            ('provider_code', '=', 'ompay'), ('reference', '=', reference),
+        ])
+        if (
+            not tx_sudo
+            or tx_sudo.id != request.session.get(PaymentPostProcessing.MONITORED_TX_ID_KEY)
+            or tx_sudo.operation != 'online_direct'
+            or tx_sudo.provider_id.ompay_flow != 'merchant_hosted'
+            or tx_sudo.provider_id.state == 'disabled'
+            or tx_sudo.state != 'draft'
+            or tx_sudo.provider_reference
+        ):
+            raise refusal
+        return tx_sudo
 
     @staticmethod
     def _sanitize_card(card):

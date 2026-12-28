@@ -96,6 +96,7 @@ rejected with a `402` error, the flow is not enabled for you — contact OMPAY.
 | "OMPAY rejected the API key or secret" | Credentials do not match the mode — sandbox keys in Test Mode, production keys when Enabled |
 | `402` on payment | The flow or the card's BIN range is not enabled on your OMPAY account |
 | Order stuck pending | Run the **OMPAY: Poll pending transactions** scheduled action |
+| OMPAY shows a longer reference than Odoo | Expected: OMPAY receives the Odoo reference followed by a dash and eight characters, so that it is unique |
 
 ## Support
 
