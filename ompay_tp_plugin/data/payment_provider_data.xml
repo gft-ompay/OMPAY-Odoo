@@ -14,11 +14,6 @@
         <field name="inline_form_view_id" ref="ompay_tp_plugin.inline_form"/>
     </record>
 
-    <!--
-        OMPAY sends no webhooks, so a customer who abandons the hosted payment page
-        would otherwise leave the transaction pending forever. This sweep asks
-        OMPAY for the real outcome.
-    -->
     <record id="cron_poll_pending_transactions" model="ir.cron">
         <field name="name">OMPAY: Poll pending transactions</field>
         <field name="model_id" ref="payment.model_payment_transaction"/>

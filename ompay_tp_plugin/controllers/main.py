@@ -20,27 +20,16 @@ class OMPayController(http.Controller):
 
     @http.route(_return_url, type='http', auth='public', methods=['GET'])
     def ompay_return_from_checkout(self, **data):
-        """Process the customer's return from an OMPAY-hosted page.
-
-        OMPAY appends `transaction_id` and `reference_number` to the return URL and
-        nothing else. A status sitting in the query string is visible to — and
-        forgeable by — the customer, so the query string is used only to identify
-        which transaction to ask about. The outcome is always resolved by a
-        server-to-server status inquiry.
-
-        :param dict data: The query string parameters appended by OMPAY.
-        """
+        """Process the customer's return from an OMPAY page."""
         _logger.info("Handling redirection from OMPAY with data:\n%s", pprint.pformat(data))
 
         tx_sudo = request.env['payment.transaction'].sudo()._search_by_reference('ompay', data)
-        # Only a payment OMPAY has given an identifier has something to confirm here.
         if not tx_sudo or not tx_sudo.provider_reference:
             return request.redirect('/payment/status')
 
         try:
             payment_data = tx_sudo._ompay_fetch_payment_data()
         except ValidationError:
-            # Leave the transaction pending; the polling cron will resolve it.
             _logger.warning(
                 "Could not confirm OMPAY transaction %s on return.", tx_sudo.reference
             )
@@ -51,18 +40,9 @@ class OMPayController(http.Controller):
 
     @http.route(_merchant_hosted_url, type='jsonrpc', auth='public')
     def ompay_merchant_hosted_payment(self, reference, card, browser=None):
-        """Submit a card collected by the inline form to OMPAY.
-
-        :param str reference: The reference of the transaction being paid.
-        :param dict card: The card details collected by the inline form.
-        :param dict browser: The 3-D Secure 2 browser fingerprint.
-        :return: The URL to send the customer to next.
-        :rtype: dict
-        """
+        """Submit a card collected by the inline form to OMPAY."""
         tx_sudo = self._get_checkout_transaction(reference)
 
-        # 3-D Secure 2 asks for the cardholder's address. The server takes it from the
-        # connection and ignores whatever the browser claims.
         browser = {
             **(browser if isinstance(browser, dict) else {}),
             'ip': request.httprequest.remote_addr,
@@ -72,15 +52,12 @@ class OMPayController(http.Controller):
                 card=self._sanitize_card(card), browser=browser
             )
         except ValidationError as creation_error:
-            # OMPAY may have charged the card although its answer never came back.
             tx_sudo._process('ompay', tx_sudo._ompay_recover_after_failed_creation(creation_error))
             return {'redirect_url': '/payment/status'}
 
-        # 3-D Secure: the customer finishes on an OMPAY-hosted OTP page.
         if payment_data.get('redirect_url'):
             return {'redirect_url': payment_data['redirect_url']}
 
-        # Frictionless authorisation: confirm before trusting the result.
         try:
             confirmed_data = tx_sudo._ompay_fetch_payment_data()
         except ValidationError:
@@ -91,13 +68,7 @@ class OMPayController(http.Controller):
 
     @staticmethod
     def _get_checkout_transaction(reference):
-        """Return the transaction of the current checkout, or refuse.
-
-        :param str reference: The reference of the transaction, as sent by the browser.
-        :return: The transaction, in sudo mode.
-        :rtype: payment.transaction
-        :raise ValidationError: If the payment cannot be submitted.
-        """
+        """Return the transaction of the current checkout, or refuse."""
         refusal = ValidationError(_(
             "This payment can no longer be submitted. Please go back and start the payment again."
         ))
@@ -120,14 +91,7 @@ class OMPayController(http.Controller):
 
     @staticmethod
     def _sanitize_card(card):
-        """Strip the card payload down to the fields OMPAY expects.
-
-        Anything else the browser sent is dropped rather than forwarded.
-
-        :param dict card: The raw card details from the inline form.
-        :return: The sanitized card details.
-        :rtype: dict
-        """
+        """Keep the card fields OMPAY expects."""
         card = card or {}
         digits_only = ('number', 'cvv', 'exp_month', 'exp_year')
         sanitized = {}

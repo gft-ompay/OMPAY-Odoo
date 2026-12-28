@@ -2,12 +2,10 @@
 
 {
     'name': "OMPAY Payment Gateway",
-    'version': '19.0.2.0.3',
+    'version': '19.0.2.0.4',
     'category': 'Accounting/Payment Providers',
     'sequence': 350,
     'summary': "Accept card payments in Omani Rial through OMPAY.",
-    # Non-empty string so Odoo does not fall back to the README; the Apps
-    # listing is rendered from static/description/index.html instead.
     'description': " ",
     'author': "OMPAY",
     'maintainer': "OMPAY",

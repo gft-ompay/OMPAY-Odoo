@@ -32,7 +32,7 @@ class TestCardRoute(OmpayCommon):
     @mute_logger('odoo.http')
     def test_submitted_payment_is_refused(self):
         tx = self._start_checkout()
-        tx.provider_reference = 'ompay-tx-1'  # Waiting on the 3-D Secure page.
+        tx.provider_reference = 'ompay-tx-1'
         with self._patch_create(return_value=OTP) as create:
             self.assertIn(REFUSAL, self._refusal_of(tx.reference))
         create.assert_not_called()

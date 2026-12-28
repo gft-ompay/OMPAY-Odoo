@@ -1,10 +1,4 @@
-/**
- * OMPAY payment form handling.
- *
- * Bank Hosted needs nothing here: Odoo's default redirect flow submits the form
- * built by the `redirect_form` template. Merchant Hosted collects the card in the
- * inline form and hands it to the server, which calls the OMPAY API.
- */
+/** OMPAY payment form handling. */
 
 import { patch } from '@web/core/utils/patch';
 import { rpc, RPCError } from '@web/core/network/rpc';
@@ -16,20 +10,7 @@ patch(PaymentForm.prototype, {
 
     // #=== DOM MANIPULATION ===#
 
-    /**
-     * Switch to the direct flow when OMPAY is configured for Merchant Hosted.
-     *
-     * The inline form is only rendered for Merchant Hosted, so its presence is
-     * what distinguishes the two flows on the client.
-     *
-     * @override method from @payment/interactions/payment_form
-     * @param {number} providerId - The id of the selected payment option's provider.
-     * @param {string} providerCode - The code of the selected payment option's provider.
-     * @param {number} paymentOptionId - The id of the selected payment option.
-     * @param {string} paymentMethodCode - The code of the selected payment method, if any.
-     * @param {string} flow - The online payment flow of the selected payment option.
-     * @return {void}
-     */
+    /** Switch to the direct flow when OMPAY is configured for Merchant Hosted. */
     async _prepareInlineForm(providerId, providerCode, paymentOptionId, paymentMethodCode, flow) {
         if (providerCode !== 'ompay') {
             await super._prepareInlineForm(...arguments);
@@ -41,19 +22,14 @@ patch(PaymentForm.prototype, {
 
         const inlineForm = document.getElementById(`o_ompay_inline_form_${providerId}`);
         if (!inlineForm) {
-            return;  // Bank Hosted: let Odoo run its standard redirect flow.
+            return;
         }
 
         this._ompayBindInputFormatting(providerId);
         this._setPaymentFlow('direct');
     },
 
-    /**
-     * Format the card number and expiry as the customer types.
-     *
-     * @param {number} providerId - The id of the selected payment option's provider.
-     * @return {void}
-     */
+    /** Format the card number and expiry as the customer types. */
     _ompayBindInputFormatting(providerId) {
         const numberInput = document.getElementById(`o_ompay_card_number_${providerId}`);
         const expiryInput = document.getElementById(`o_ompay_card_expiry_${providerId}`);
@@ -87,19 +63,7 @@ patch(PaymentForm.prototype, {
 
     // #=== PAYMENT FLOW ===#
 
-    /**
-     * Send the collected card to the server, then follow OMPAY's instruction.
-     *
-     * OMPAY answers with an OTP page to visit when 3-D Secure is required, and
-     * otherwise the server confirms the outcome before replying.
-     *
-     * @override method from @payment/interactions/payment_form
-     * @param {string} providerCode - The code of the selected payment option's provider.
-     * @param {number} paymentOptionId - The id of the selected payment option.
-     * @param {string} paymentMethodCode - The code of the selected payment method, if any.
-     * @param {object} processingValues - The processing values of the transaction.
-     * @return {void}
-     */
+    /** Send the collected card to the server, then follow OMPAY's instruction. */
     async _processDirectFlow(providerCode, paymentOptionId, paymentMethodCode, processingValues) {
         if (providerCode !== 'ompay') {
             await super._processDirectFlow(...arguments);
@@ -134,12 +98,7 @@ patch(PaymentForm.prototype, {
         }
     },
 
-    /**
-     * Read and validate the card fields.
-     *
-     * @param {number} providerId - The id of the selected payment option's provider.
-     * @return {object|null} The card details, or null when they are incomplete.
-     */
+    /** Read and validate the card fields. */
     _ompayCollectCard(providerId) {
         const value = id => (document.getElementById(id)?.value || '').trim();
 
@@ -161,11 +120,7 @@ patch(PaymentForm.prototype, {
         };
     },
 
-    /**
-     * Collect the browser characteristics 3-D Secure 2 requires.
-     *
-     * @return {object} The browser fingerprint.
-     */
+    /** Collect the browser characteristics 3-D Secure 2 requires. */
     _ompayCollectBrowserData() {
         return {
             userAgent: navigator.userAgent,

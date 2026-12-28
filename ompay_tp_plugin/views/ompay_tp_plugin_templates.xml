@@ -1,19 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo>
 
-    <!--
-        Bank Hosted. The transaction is created server side and `api_url` already
-        points at the OMPAY payment page, so this form carries no parameters.
-    -->
+    <!-- Bank Hosted -->
     <template id="redirect_form">
         <form t-att-action="api_url" method="get"/>
     </template>
 
-    <!--
-        Merchant Hosted. Card details are collected here and posted to the OMPAY
-        API from the server. Fields are deliberately not named like a normal Odoo
-        form input: nothing here is submitted with the surrounding page.
-    -->
+    <!-- Merchant Hosted -->
     <template id="inline_form">
         <div t-attf-id="o_ompay_inline_form_{{provider_id}}" class="o_ompay_inline_form">
             <div class="alert alert-info py-2 mb-3" t-if="provider_sudo.state == 'test'">

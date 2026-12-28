@@ -23,7 +23,6 @@ QUIET = (
 class TestPaymentOutcomes(OmpayCommon):
 
     def _inquiry(self, tx, **values):
-        """What OMPAY's inquiry answers for `tx` once it has been paid."""
         return {
             'transaction_id': 'ompay-tx-1', 'reference_number': tx.ompay_reference,
             'status': 'SUCCESSFUL', 'amount': '15.750', 'currency': 'OMR', **values,
@@ -148,7 +147,7 @@ class TestPaymentOutcomes(OmpayCommon):
             patch.object(self.env.cr, 'commit'),
         ):
             self.env['payment.transaction']._cron_ompay_poll_pending_transactions()
-            self.assertEqual(tx.state, 'pending')  # Too recent to decide.
+            self.assertEqual(tx.state, 'pending')
             self._age(tx, 1)
             self.env['payment.transaction']._cron_ompay_poll_pending_transactions()
         self.assertEqual(tx.state, 'error')
@@ -187,10 +186,91 @@ class TestPaymentOutcomes(OmpayCommon):
         tx._process('ompay', self._inquiry(tx, status='PROCESSING', amount=None, currency=None))
         self.assertEqual(tx.state, 'pending')
 
+    # === Refunds === #
+
+    def _paid(self):
+        return self._create_transaction('redirect', state='done', provider_reference='ompay-tx-1')
+
+    def _refunds(self, *refunds):
+        return self._answer(
+            {'success': True, 'data': {'refund_summary': {'refunds': list(refunds)}}})
+
+    def _listed(self, refund_id, status='SUCCESSFUL'):
+        return {'id': refund_id, 'transaction_type': 'REFUND', 'amount': 15.75, 'status': status}
+
+    def _refunded(self, status=200, refund_status='SUCCESSFUL'):
+        done = refund_status == 'SUCCESSFUL'
+        return self._answer({'success': done, 'data': {
+            'refunded': done, 'refund_status': refund_status,
+            'refund_transaction_id': 'ompay-refund-1',
+        }}, status)
+
+    def _poll(self, *answers):
+        with (
+            patch(OMPAY_REQUEST, side_effect=list(answers)),
+            patch.object(self.env.cr, 'commit'),
+        ):
+            self.env['payment.transaction']._cron_ompay_poll_pending_transactions()
+
+    def _refund_with(self, answer, *listed, paid=None):
+        paid = paid or self._paid()
+        with patch(OMPAY_REQUEST, side_effect=[self._refunds(*listed), answer]) as ompay:
+            refund = paid._refund()
+        return refund, ompay
+
+    @mute_logger(*QUIET)
+    def test_a_refund_waits_for_the_bank(self):
+        refund, ompay = self._refund_with(self._refunded())
+        self.assertEqual((refund.state, refund.provider_reference), ('done', 'ompay-refund-1'))
+        self.assertEqual(ompay.call_args_list[1].kwargs['timeout'], const.REFUND_TIMEOUT)
+
+    @mute_logger(*QUIET)
+    def test_a_refund_with_no_answer_is_pending_and_no_other_is_sent(self):
+        paid = self._paid()
+        refund, _ompay = self._refund_with(requests.exceptions.ReadTimeout(), paid=paid)
+        self.assertEqual(refund.state, 'pending')
+        with patch(OMPAY_REQUEST) as ompay:
+            second = paid._refund()
+        ompay.assert_not_called()
+        self.assertEqual(second.state, 'error')
+
+    @mute_logger(*QUIET)
+    def test_a_refund_with_no_answer_is_settled_from_ompays_records(self):
+        older = self._listed('older')
+        refund, _ompay = self._refund_with(self._answer({}, 502), older)
+        self.assertEqual(refund.state, 'pending')
+        self._poll(self._refunds(older))
+        self.assertEqual(refund.state, 'pending')
+        self._poll(self._refunds(older, self._listed('ours', status='PENDING')))
+        self.assertEqual(refund.state, 'pending')
+        self._poll(self._refunds(older, self._listed('ours')))
+        self.assertEqual((refund.state, refund.provider_reference), ('done', 'ours'))
+
+    @mute_logger(*QUIET)
+    def test_a_refund_ompay_never_received_can_be_sent_again(self):
+        paid = self._paid()
+        refund, _ompay = self._refund_with(requests.exceptions.ConnectionError(), paid=paid)
+        self._age(refund, 1)
+        self._poll(self._refunds())
+        self.assertEqual(refund.state, 'error')
+        again, _ompay = self._refund_with(self._refunded(), paid=paid)
+        self.assertEqual(again.state, 'done')
+
+    @mute_logger(*QUIET)
+    def test_a_refused_refund_is_an_error(self):
+        refund, _ompay = self._refund_with(self._refunded(422, 'FAILED'))
+        self.assertEqual(refund.state, 'error')
+
+    @mute_logger(*QUIET)
+    def test_no_refund_is_sent_when_ompay_cannot_be_asked_first(self):
+        with patch(OMPAY_REQUEST, side_effect=[requests.exceptions.ConnectionError()]) as ompay:
+            refund = self._paid()._refund()
+        self.assertEqual((ompay.call_count, refund.state), (1, 'error'))
+
     # === The polling job === #
 
     def test_the_polling_job_follows_every_payment_that_can_still_change(self):
-        lost = self._create_transaction('direct', reference='LOST')  # No OMPAY identifier.
+        lost = self._create_transaction('direct', reference='LOST')
         lost._set_pending()
         reviewed = self._create_transaction(
             'direct', reference='REVIEWED', provider_reference='ompay-tx-2')
