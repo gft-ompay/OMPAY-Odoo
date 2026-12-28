@@ -1,5 +1,9 @@
 # Changelog
 
+## 19.0.2.0.3
+
+Security fixes.
+
 ## 19.0.2.0.2
 
 Reliability fixes for payment reconciliation and refunds. No configuration

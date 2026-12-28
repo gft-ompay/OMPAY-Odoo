@@ -144,6 +144,12 @@ class PaymentProvider(models.Model):
             'Accept': 'application/json',
         }
 
+    def _log_request(self, method, url, payload, *, reference=None):
+        """Override of `payment` to redact the card."""
+        if self.code == 'ompay' and isinstance(payload, dict) and 'card' in payload:
+            payload = {**payload, 'card': '[REDACTED]'}
+        super()._log_request(method, url, payload, reference=reference)
+
     def _parse_response_content(self, response, **kwargs):
         """Override of `payment` to unwrap the OMPAY response envelope.
 
