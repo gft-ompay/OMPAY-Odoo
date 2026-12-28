@@ -2,7 +2,7 @@
 
 {
     'name': "OMPAY Payment Gateway",
-    'version': '19.0.2.0.3',
+    'version': '20.0.2.0.3',
     'category': 'Accounting/Payment Providers',
     'sequence': 350,
     'summary': "Accept card payments in Omani Rial through OMPAY.",
@@ -24,6 +24,7 @@
         'views/payment_provider_views.xml',
 
         'data/payment_provider_data.xml',
+        'data/payment_method_data.xml',
     ],
     'assets': {
         'web.assets_frontend': [

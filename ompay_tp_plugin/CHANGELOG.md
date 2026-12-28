@@ -1,5 +1,18 @@
 # Changelog
 
+## 20.0.2.0.3
+
+First release for Odoo 20.0.
+
+### Changed for Odoo 20
+
+- The sandbox or the live API is chosen by Odoo's **Live** switch. OMPAY asks for its API key and secret
+  before it can be published.
+- The card payment method belongs to the OMPAY provider.
+- Payment data is applied by Odoo's processing job.
+
+Security fixes.
+
 ## 19.0.2.0.3
 
 Security fixes.

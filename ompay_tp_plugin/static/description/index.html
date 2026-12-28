@@ -101,7 +101,7 @@
       </div>
       <div style="border-left:3px solid #2D13EA;padding:4px 0 4px 16px;margin-bottom:18px;">
         <strong style="font-size:16px;">Sandbox and production</strong><br/>
-        <span style="color:#555;">A provider left in Test Mode uses the OMPAY sandbox; enabling it switches to the live API. No separate environment setting to keep in sync.</span>
+        <span style="color:#555;">While Live is off the provider uses the OMPAY sandbox; switching Live on uses the live API. No separate environment setting to keep in sync.</span>
       </div>
       <div style="border-left:3px solid #2D13EA;padding:4px 0 4px 16px;">
         <strong style="font-size:16px;">Status you can trust</strong><br/>
@@ -115,14 +115,14 @@
     <div style="max-width:900px;margin:0 auto;">
       <h3 style="color:#2D13EA;font-size:23px;margin:0 0 20px;text-align:center;">Set up in four steps</h3>
       <ol style="font-size:16px;color:#444;padding-left:22px;margin:0;">
-        <li style="margin-bottom:10px;">Install the module, then open <strong>Accounting &rsaquo; Configuration &rsaquo; Payment Providers</strong> and select <strong>OMPAY</strong>.</li>
+        <li style="margin-bottom:10px;">Install the module, then open <strong>Accounting &rsaquo; Configuration &rsaquo; Online Payments</strong> and select <strong>OMPAY</strong>.</li>
         <li style="margin-bottom:10px;">Paste the <strong>API Key</strong> and <strong>API Secret</strong> that OMPAY issued you.</li>
         <li style="margin-bottom:10px;">Choose your checkout flow. Leave it on <strong>Bank Hosted</strong> unless you are PCI DSS SAQ D certified.</li>
-        <li>Keep the provider in <strong>Test Mode</strong> while you verify with sandbox credentials, then set it to <strong>Enabled</strong> and swap in your production keys.</li>
+        <li>Click the <strong>Unpublished</strong> button so it reads <strong>Published</strong>. Keep <strong>Live</strong> unticked while you verify with sandbox credentials, then tick it and swap in your production keys.</li>
       </ol>
       <p style="font-size:14px;color:#666;margin:18px 0 0;">
         If your store prices in Omani Rial, check that the OMR currency is set to
-        <strong>3 decimal places</strong> under Accounting &rsaquo; Configuration &rsaquo; Currencies.
+        <strong>3 decimal places</strong> under Accounting &rsaquo; Configuration &rsaquo; Accounting &rsaquo; Currencies.
       </p>
     </div>
   </div>
@@ -131,7 +131,7 @@
   <div style="max-width:900px;margin:0 auto;padding:36px 16px;">
     <h3 style="color:#2D13EA;font-size:23px;margin:0 0 16px;">Requirements</h3>
     <ul style="font-size:16px;color:#444;padding-left:22px;margin:0;">
-      <li style="margin-bottom:8px;">Odoo 19.0 (Community or Enterprise)</li>
+      <li style="margin-bottom:8px;">Odoo 20.0 (Community or Enterprise)</li>
       <li style="margin-bottom:8px;">An OMPAY merchant account with API credentials</li>
       <li style="margin-bottom:8px;">The checkout flow you intend to use enabled on your OMPAY account</li>
       <li>Self-hosted or Odoo.sh. Odoo Online does not permit third-party modules containing Python code.</li>

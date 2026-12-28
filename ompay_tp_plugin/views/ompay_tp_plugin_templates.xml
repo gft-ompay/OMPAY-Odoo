@@ -11,15 +11,18 @@
 
     <!--
         Merchant Hosted. Card details are collected here and posted to the OMPAY
-        API from the server. Fields are deliberately not named like a normal Odoo
-        form input: nothing here is submitted with the surrounding page.
+        API from the server. The inputs have no `name`, so they are never submitted with the page.
+
+        Odoo 20 renders this form whenever the provider has one, so for Bank Hosted it must
+        render nothing: the checkout script reads the presence of this element as "Merchant Hosted".
     -->
     <template id="inline_form">
-        <div t-attf-id="o_ompay_inline_form_{{provider_id}}" class="o_ompay_inline_form">
-            <div class="alert alert-info py-2 mb-3" t-if="provider_sudo.state == 'test'">
+        <div t-if="provider_sudo.ompay_flow == 'merchant_hosted'"
+             t-attf-id="o_ompay_inline_form_{{provider_id}}" class="o_ompay_inline_form">
+            <div class="alert alert-info py-2 mb-3" role="status" t-if="not provider_sudo.is_live">
                 <small>
                     <b>Test mode.</b>
-                    No real money will move. Amounts ending in 00 are declined on purpose.
+                    No real money will move. Use the test cards from the OMPAY sandbox documentation.
                 </small>
             </div>
 
@@ -29,7 +32,6 @@
                 </label>
                 <input type="text"
                        t-attf-id="o_ompay_card_number_{{provider_id}}"
-                       name="o_ompay_card_number"
                        class="form-control"
                        inputmode="numeric"
                        autocomplete="cc-number"
@@ -43,7 +45,6 @@
                 </label>
                 <input type="text"
                        t-attf-id="o_ompay_card_holder_{{provider_id}}"
-                       name="o_ompay_card_holder"
                        class="form-control"
                        autocomplete="cc-name"/>
             </div>
@@ -55,7 +56,6 @@
                     </label>
                     <input type="text"
                            t-attf-id="o_ompay_card_expiry_{{provider_id}}"
-                           name="o_ompay_card_expiry"
                            class="form-control"
                            inputmode="numeric"
                            autocomplete="cc-exp"
@@ -68,7 +68,6 @@
                     </label>
                     <input type="text"
                            t-attf-id="o_ompay_card_cvv_{{provider_id}}"
-                           name="o_ompay_card_cvv"
                            class="form-control"
                            inputmode="numeric"
                            autocomplete="cc-csc"

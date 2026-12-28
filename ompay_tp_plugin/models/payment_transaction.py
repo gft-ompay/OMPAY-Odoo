@@ -5,6 +5,7 @@ from datetime import timedelta
 
 from odoo import _, api, fields, models
 from odoo.exceptions import ValidationError
+from odoo.fields import Domain
 from odoo.tools import urls
 
 from odoo.addons.payment.logging import get_payment_logger
@@ -12,9 +13,6 @@ from odoo.addons.ompay_tp_plugin import const
 
 
 _logger = get_payment_logger(__name__, const.SENSITIVE_KEYS)
-
-# How many transactions the polling cron works through between batches.
-POLL_BATCH_SIZE = 100
 
 
 class PaymentTransaction(models.Model):
@@ -42,7 +40,10 @@ class PaymentTransaction(models.Model):
         txs = super().create(vals_list)
         for tx in txs.filtered(lambda t: t.provider_code == 'ompay'):
             # OMPAY takes 100 characters, and prefixes and suffixes the reference of a refund.
-            tx.ompay_reference = f'{tx.reference[:80]}-{secrets.token_hex(4)}'
+            # Safe to replay: it only completes the transaction created just above.
+            tx.with_context(payment_safe_write=True).write({
+                'ompay_reference': f'{tx.reference[:80]}-{secrets.token_hex(4)}',
+            })
         return txs
 
     def _ompay_get_reference(self):
@@ -80,7 +81,8 @@ class PaymentTransaction(models.Model):
         """Create the transaction at OMPAY and store its identifier.
 
         Passing `card` selects the Merchant Hosted endpoint; omitting it selects
-        Bank Hosted.
+        Bank Hosted. An empty card still selects Merchant Hosted, and OMPAY refuses it: it must
+        never turn into a Bank Hosted payment page the customer did not ask for.
 
         Note: `self.ensure_one()`
 
@@ -103,57 +105,105 @@ class PaymentTransaction(models.Model):
             'return_url': urls.urljoin(base_url, '/payment/ompay/return'),
         }
 
-        if card:
+        if card is not None:
             endpoint = const.ENDPOINT_MERCHANT_HOSTED
             payload['card'] = card
             payload['browser'] = browser or {}
         else:
             endpoint = const.ENDPOINT_BANK_HOSTED
 
-        # A failed request raises and leaves the transaction in draft. For a card, the caller
-        # then finds out whether OMPAY took it (`_ompay_recover_after_failed_creation`).
+        # Odoo 20's transaction-level helper only passes the reference along: it does not mark the
+        # transaction as errored when the request fails. A failure raises, and the transaction
+        # stays draft. For a card, `_ompay_pay_with_card` then finds out whether OMPAY took it.
         payment_data = self._send_api_request('POST', endpoint, json=payload)
 
         if transaction_id := payment_data.get('transaction_id'):
-            self.provider_reference = transaction_id
+            # Odoo 20 refuses direct writes to a payment transaction unless the update can be
+            # replayed. This one can: it only keeps the identifier so the polling job can find a
+            # customer who never comes back, and if a rollback loses it OMPAY can still be asked by
+            # reference number.
+            self.with_context(payment_safe_write=True).write({'provider_reference': transaction_id})
 
         return payment_data
 
-    def _ompay_recover_after_failed_creation(self, creation_error):
-        """Find out what OMPAY did with a card whose creation request failed.
+    def _ompay_pay_with_card(self, card, browser):
+        """Send a card to OMPAY and return where the customer goes next (Merchant Hosted).
 
-        The request may have reached OMPAY and charged the card although the answer never came
-        back. Telling the customer "failed" would be a guess that can end with a payment nobody
-        follows up, and a second charge when they try again, so OMPAY is asked first.
+        The answer is recorded before returning, so the transaction leaves "draft" and the same
+        form cannot be submitted twice.
 
         Note: `self.ensure_one()`
 
-        :param ValidationError creation_error: Why the creation request failed.
-        :return: The payment data to process: OMPAY's answer when it knows the payment, otherwise
-                 a placeholder that keeps the transaction pending for the polling job.
-        :rtype: dict
-        :raise ValidationError: `creation_error`, if nothing can have been charged, so that the
-                                customer can try again.
+        :param dict card: The sanitized card details.
+        :param dict browser: The sanitized 3-D Secure 2 browser data, with the cardholder's IP.
+        :return: The URL to send the customer to.
+        :rtype: str
+        :raise ValidationError: If OMPAY did not take the payment, so the customer can try again.
         """
         self.ensure_one()
 
         try:
+            payment_data = self._ompay_create_payment(card=card, browser=browser)
+        except ValidationError as creation_error:
+            # The request may have reached OMPAY and charged the card although the answer never
+            # came back (a time-out, a dropped connection, a request that was replayed and got
+            # DUPLICATE_ENTRY). Telling the customer "failed" would be a guess that ends with a
+            # payment nobody follows up, and a second charge when they try again, so OMPAY is asked.
+            self._record(self._ompay_recover_after_failed_creation(creation_error))
+            return '/payment/status'
+
+        # 3-D Secure: the customer finishes on an OMPAY-hosted OTP page.
+        if redirect_url := payment_data.get('redirect_url'):
+            self._record(payment_data)
+            return redirect_url
+
+        # Frictionless authorisation: confirm the outcome before trusting it.
+        try:
+            payment_data = self._ompay_fetch_payment_data()
+        except ValidationError:
+            payment_data = self._ompay_in_flight_data()  # The polling job resolves it.
+        self._record(payment_data)
+        return '/payment/status'
+
+    def _ompay_recover_after_failed_creation(self, creation_error):
+        """Find out what OMPAY did with a card whose creation request failed.
+
+        :param ValidationError creation_error: Why the creation request failed.
+        :return: What to record: OMPAY's answer when it knows the payment, otherwise a
+                 placeholder for the polling job to resolve.
+        :rtype: dict
+        :raise ValidationError: `creation_error`, if nothing can have been charged (OMPAY has no
+                                payment with this reference, or rejects the key the card was sent
+                                with), so that the customer can try again.
+        """
+        try:
             return self._ompay_fetch_payment_data()
         except ValidationError as inquiry_error:
-            # OMPAY does not know the payment, or it rejects the key the card was sent with.
             if self._ompay_error_is(inquiry_error, 'TRANSACTION_NOT_FOUND', 'INVALID_CREDENTIALS'):
                 raise creation_error from None
             _logger.warning(
-                "Could not tell whether OMPAY took the card for transaction %s (%s; then %s). It"
-                " is kept pending for the polling job.",
-                self.reference, creation_error, inquiry_error,
+                "Could not tell whether OMPAY took the card for transaction %s (%s; then %s). It is"
+                " kept pending for the polling job.", self.reference, creation_error, inquiry_error,
             )
-            return {'reference_number': self._ompay_get_reference(), 'status': 'PROCESSING'}
+            return self._ompay_in_flight_data()
 
     @staticmethod
     def _ompay_error_is(error, *codes):
         """Return whether a failed request was answered with one of these OMPAY error codes."""
         return any(const.ERROR_MESSAGES[code] in str(error) for code in codes)
+
+    def _ompay_in_flight_data(self):
+        """Return payment data for a payment whose outcome could not be read right now.
+
+        Recording it moves the transaction out of "draft" and into the polling job's care.
+
+        :rtype: dict
+        """
+        return {
+            'transaction_id': self.provider_reference or None,
+            'reference_number': self._ompay_get_reference(),
+            'status': 'PROCESSING',
+        }
 
     def _ompay_fetch_payment_data(self):
         """Fetch the authoritative status of this transaction from OMPAY.
@@ -201,21 +251,9 @@ class PaymentTransaction(models.Model):
             'POST', const.ENDPOINT_REFUND % source_tx.provider_reference, json=payload
         )
 
-        if refund_transaction_id := payment_data.get('refund_transaction_id'):
-            self.provider_reference = refund_transaction_id
-
-        refund_status = (payment_data.get('refund_status') or '').upper()
-        if payment_data.get('refunded') and refund_status == 'SUCCESSFUL':
-            self._set_done()
-            remaining = payment_data.get('refundable_remaining')
-            if remaining is not None:
-                self._log_message_on_linked_documents(_(
-                    "OMPAY refund completed. Remaining refundable amount: %s.", remaining
-                ))
-        else:
-            self._set_error(
-                payment_data.get('error_message') or _("OMPAY declined the refund.")
-            )
+        # The refund transaction is updated by the processing job, which reads OMPAY's answer in
+        # `_apply_updates` (Odoo 20 refuses direct state changes outside of it).
+        self._record(payment_data)
 
     # === BUSINESS METHODS - PAYMENT DATA === #
 
@@ -244,27 +282,34 @@ class PaymentTransaction(models.Model):
         ], limit=1)
 
     def _extract_amount_data(self, payment_data):
-        """Override of `payment` to extract the amount and currency from the payment data."""
+        """Override of `payment` to extract the amount and currency from the payment data.
+
+        A success needs an amount and a currency. A refund, whose amount is the one we sent, is
+        lenient.
+        """
         if self.provider_code != 'ompay':
             return super()._extract_amount_data(payment_data)
 
-        currency_code = payment_data.get('currency')
+        if self.operation == 'refund':
+            # A refund answer carries the amount but not the currency, which is the one we asked in.
+            amount = payment_data.get('refund_amount')
+            currency_code = self.currency_id.name
+            if amount is None:
+                return None
+        else:
+            amount = payment_data.get('amount')
+            currency_code = payment_data.get('currency')
+
         try:
             # The inquiry endpoint may return the amount as a string.
-            amount = float(payment_data.get('amount'))
+            amount = float(amount)
         except (TypeError, ValueError):
             amount = None
 
-        if amount is None or not currency_code:
-            if (payment_data.get('status') or '').upper() not in const.PAYMENT_STATUS_MAPPING['done']:
-                return None  # Nothing is being confirmed, so there is nothing to compare.
-            # A success needs an amount and a currency.
-            return {'amount': None, 'currency_code': None}
-
-        precision_digits = 3 if currency_code.upper() in const.THREE_DECIMAL_CURRENCIES else 2
+        precision_digits = 3 if (currency_code or '').upper() in const.THREE_DECIMAL_CURRENCIES else 2
         return {
             'amount': amount,
-            'currency_code': currency_code,
+            'currency_code': currency_code or None,
             'precision_digits': precision_digits,
         }
 
@@ -272,6 +317,16 @@ class PaymentTransaction(models.Model):
         """Override of `payment` to update the transaction based on the payment data."""
         if self.provider_code != 'ompay':
             return super()._apply_updates(payment_data)
+
+        if self.operation == 'refund' and ('refunded' in payment_data or 'refund_status' in payment_data):
+            return self._ompay_apply_refund_updates(payment_data)
+
+        if payment_data.get('ompay_never_received'):  # Recorded by the polling job.
+            self._set_error(_(
+                "OMPAY has no record of this payment, so the card was not charged. Please pay"
+                " again."
+            ))
+            return
 
         if transaction_id := payment_data.get('transaction_id'):
             self.provider_reference = transaction_id
@@ -283,10 +338,10 @@ class PaymentTransaction(models.Model):
             self._set_pending()
         elif status in const.PAYMENT_STATUS_MAPPING['done']:
             self._set_done()
-        elif status in const.PAYMENT_STATUS_MAPPING['error'] and payment_data.get('outcome_unconfirmed'):
+        elif status in const.PAYMENT_STATUS_MAPPING['error'] and self._ompay_is_unconfirmed(payment_data):
             # OMPAY closed the payment itself because the bank never answered. The customer may
-            # have been charged: OMPAY reviews it, then confirms the payment or returns the money.
-            # This is not final, so keep the payment pending and let the polling resolve it.
+            # have been charged: OMPAY reviews it and either confirms the payment or returns the
+            # money. This is not a final failure, so keep waiting and let the polling resolve it.
             self._ompay_hold_for_review()
         elif status in const.PAYMENT_STATUS_MAPPING['error']:
             self._set_error(_(
@@ -309,22 +364,85 @@ class PaymentTransaction(models.Model):
     def _ompay_hold_for_review(self):
         """Keep a payment pending, with a note not to charge the customer again.
 
-        Most often the payment is already pending by then, and Odoo only moves a payment to
+        Most often the payment is already pending by now (OMPAY said PROCESSING when the customer
+        came back, and gave up on the bank six minutes later), and Odoo only moves a payment to
         pending from draft, so the note is written here.
-
-        Note: `self.ensure_one()`
         """
-        self.ensure_one()
-
-        note = _(
-            "OMPAY could not confirm this payment with the bank and is reviewing it. Do not"
-            " charge the customer again; this updates by itself once OMPAY has decided."
-        )
+        note = self._ompay_held_note()
         if self.state == 'draft':
             self._set_pending(state_message=note)
         elif self.state == 'pending' and self.state_message != note:
-            self.state_message = note
+            self.state_message = note  # The processing job runs with `payment_safe_write`.
             self._log_message_on_linked_documents(note)
+
+    def _ompay_held_note(self):
+        """Return the note left on a payment OMPAY is reviewing.
+
+        :rtype: str
+        """
+        return _(
+            "OMPAY could not confirm this payment with the bank and is reviewing it. Do not"
+            " charge the customer again; this updates by itself once OMPAY has decided."
+        )
+
+    def _ompay_apply_refund_updates(self, payment_data):
+        """Update a refund transaction from OMPAY's answer to the refund request.
+
+        :param dict payment_data: The answer to `POST /transactions/:id/refund`.
+        """
+        if refund_transaction_id := payment_data.get('refund_transaction_id'):
+            self.provider_reference = refund_transaction_id
+
+        refund_status = (payment_data.get('refund_status') or '').upper()
+        if payment_data.get('refunded') and refund_status == 'SUCCESSFUL':
+            self._set_done()
+            remaining = payment_data.get('refundable_remaining')
+            if remaining is not None:
+                self._log_message_on_linked_documents(_(
+                    "OMPAY refund completed. Remaining refundable amount: %s.", remaining
+                ))
+        else:
+            self._set_error(
+                payment_data.get('error_message') or _("OMPAY declined the refund.")
+            )
+
+    @staticmethod
+    def _ompay_is_unconfirmed(payment_data):
+        """Return whether OMPAY marks a FAILED result as not yet settled.
+
+        `outcome_unconfirmed` is present on a FAILED status that is OMPAY's own decision, not
+        the bank's answer, and disappears once OMPAY has confirmed the payment or returned the money.
+
+        :param dict payment_data: The payment data returned by OMPAY.
+        :rtype: bool
+        """
+        return bool(payment_data.get('outcome_unconfirmed'))
+
+    def _ompay_has_news(self, payment_data):
+        """Return whether recording this answer could change the transaction.
+
+        A payment that is pending and has just been told it is still pending, or is still held for
+        review with the note already written, learns nothing, and recording the answer anyway
+        would only add a row for the processing job to chew through.
+
+        Note: `self.ensure_one()`
+
+        :param dict payment_data: The payment data returned by OMPAY.
+        :rtype: bool
+        """
+        self.ensure_one()
+        if self.state != 'pending':
+            return True
+        status = (payment_data.get('status') or '').upper()
+        if status in const.PAYMENT_STATUS_MAPPING['pending']:
+            return False
+        if (
+            status in const.PAYMENT_STATUS_MAPPING['error']
+            and self._ompay_is_unconfirmed(payment_data)
+            and self.state_message == self._ompay_held_note()
+        ):
+            return False
+        return True
 
     # === BUSINESS METHODS - RECONCILIATION === #
 
@@ -349,58 +467,86 @@ class PaymentTransaction(models.Model):
         )
 
     @api.model
+    def _ompay_polled_transactions(self):
+        """Return the OMPAY transactions the polling job still has to ask about.
+
+        - A transaction OMPAY knows by its own identifier and the customer never finished:
+          abandoned after `POLL_ABANDONED_AFTER_DAYS`. One that never reached OMPAY (an inline
+          form that was never submitted, say) has nothing to ask about and is left out, which also
+          keeps such drafts from crowding out payments that really are in flight.
+        - A pending transaction, with or without an OMPAY identifier (a card whose answer was
+          lost is asked about by reference): followed for `POLL_PENDING_FOR_DAYS`.
+
+        :rtype: recordset of `payment.transaction`
+        """
+        now = fields.Datetime.now()
+        abandoned_before = now - timedelta(days=const.POLL_ABANDONED_AFTER_DAYS)
+        pending_before = now - timedelta(days=const.POLL_PENDING_FOR_DAYS)
+        return self.search(
+            Domain('provider_code', '=', 'ompay') & (
+                (
+                    Domain('state', '=', 'draft')
+                    & Domain('provider_reference', '!=', False)
+                    & Domain('create_date', '>=', abandoned_before)
+                ) | (
+                    Domain('state', '=', 'pending')
+                    & Domain('create_date', '>=', pending_before)
+                )
+            ),
+            order='create_date desc',
+        )
+
+    @api.model
     def _cron_ompay_poll_pending_transactions(self):
         """Resolve OMPAY transactions that never reached a final state.
 
         Without webhooks, a customer who closes the browser on the OMPAY payment
         page leaves the transaction pending forever. This sweep asks OMPAY for the
         real outcome so a paid order is never left looking unpaid.
-        """
-        now = fields.Datetime.now()
-        abandoned_before = now - timedelta(days=const.POLL_ABANDONED_AFTER_DAYS)
-        pending_before = now - timedelta(days=const.POLL_PENDING_FOR_DAYS)
-        # A draft without a provider reference never reached OMPAY (an inline form that was never
-        # submitted, say), so there is nothing to ask about and it would fail every poll. A
-        # pending payment is asked about with or without one: a card whose answer was lost is
-        # found by its reference. Walking the whole backlog in batches keeps old entries from
-        # crowding out payments that really are in flight.
-        tx_ids = self.search([
-            ('provider_code', '=', 'ompay'),
-            '|',
-                '&', '&',
-                    ('state', '=', 'draft'),
-                    ('provider_reference', '!=', False),
-                    ('create_date', '>=', abandoned_before),
-                '&',
-                    ('state', '=', 'pending'),
-                    ('create_date', '>=', pending_before),
-        ], order='create_date desc').ids
 
-        if not tx_ids:
+        Each transaction is handled, and saved, on its own: one answer that cannot be read must
+        not hold back the others, nor cost the ones already resolved.
+        """
+        transactions = self._ompay_polled_transactions()
+        if not transactions:
             return
 
-        _logger.info("Polling %d pending OMPAY transaction(s).", len(tx_ids))
+        _logger.info("Polling %d pending OMPAY transaction(s).", len(transactions))
 
-        for start in range(0, len(tx_ids), POLL_BATCH_SIZE):
-            for tx in self.browse(tx_ids[start:start + POLL_BATCH_SIZE]):
-                try:
-                    payment_data = tx._ompay_fetch_payment_data()
-                except ValidationError as error:
-                    if tx._ompay_was_never_received(error):
-                        tx._set_error(_(
-                            "OMPAY has no record of this payment, so the card was not charged."
-                            " Please pay again."
-                        ))
-                        self.env.cr.commit()
-                    else:
-                        _logger.warning(
-                            "Could not poll OMPAY transaction %s: %s", tx.reference, error
-                        )
-                    continue
+        IrCron = self.env['ir.cron']
+        IrCron._commit_progress(remaining=len(transactions))
+        for tx in transactions:
+            try:
+                with self.env.cr.savepoint():
+                    tx._ompay_poll()
+            except Exception:  # noqa: BLE001 - whatever it is, the next transaction still waits
+                _logger.exception("Could not poll OMPAY transaction %s.", tx.reference)
+            if not IrCron._commit_progress(processed=1):
+                return  # The cron job might be killed soon; the rest waits for the next run.
 
-                status = (payment_data.get('status') or '').upper()
-                if status in const.PAYMENT_STATUS_MAPPING['pending']:
-                    continue  # Genuinely still in flight; leave it alone.
+    def _ompay_poll(self):
+        """Ask OMPAY about this transaction and queue the answer if it has anything new.
 
-                tx._process('ompay', payment_data)
-                self.env.cr.commit()  # Keep a slow provider from losing resolved transactions.
+        Odoo 20 does not process payment data on the spot: it records it, and its processing job
+        applies it, one transaction at a time, right after the polling job.
+
+        Note: `self.ensure_one()`
+        """
+        self.ensure_one()
+        try:
+            payment_data = self._ompay_fetch_payment_data()
+        except ValidationError as error:
+            if self._ompay_was_never_received(error):
+                self._record({
+                    'reference_number': self._ompay_get_reference(),
+                    'ompay_never_received': True,
+                })
+            else:
+                _logger.warning("Could not poll OMPAY transaction %s: %s", self.reference, error)
+            return
+
+        status = (payment_data.get('status') or '').upper()
+        if status in const.PAYMENT_STATUS_MAPPING['pending']:
+            return  # Genuinely still in flight; leave it alone.
+        if self._ompay_has_news(payment_data):
+            self._record(payment_data)

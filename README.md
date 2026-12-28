@@ -8,6 +8,7 @@ Each branch targets one Odoo series, which is the layout the
 | Branch | Odoo | Modules |
 |--------|------|---------|
 | `19.0` | 19.0 | `ompay_tp_plugin` |
+| `20.0` | 20.0 | `ompay_tp_plugin` |
 
 ## ompay_tp_plugin
 
@@ -26,7 +27,7 @@ every outcome is confirmed by a server-to-server status inquiry.
 
 ### Requirements
 
-- Odoo 19.0 (Community or Enterprise)
+- Odoo 20.0 (Community or Enterprise) on this branch
 - An OMPAY merchant account with API credentials
 - The checkout flow you intend to use enabled on your OMPAY account
 - Self-hosted or Odoo.sh — Odoo Online does not permit third-party modules
@@ -35,11 +36,11 @@ every outcome is confirmed by a server-to-server status inquiry.
 ### Installation
 
 Copy `ompay_tp_plugin` into your addons path, update the apps list, and install
-it. Then open **Accounting › Configuration › Payment Providers › OMPAY** and
+it. Then open **Accounting › Configuration › Online Payments › OMPAY** and
 enter the API Key and API Secret issued to you.
 
-Leave the provider in **Test Mode** to use the OMPAY sandbox; setting it to
-**Enabled** switches to the live API, so make sure the credentials match.
+Leave **Live** unticked to use the OMPAY sandbox; ticking it switches to the
+live API, so make sure the credentials match.
 
 If your store prices in Omani Rial, check that the OMR currency is set to
 **3 decimal places** — OMR is a three-decimal currency and the wrong precision

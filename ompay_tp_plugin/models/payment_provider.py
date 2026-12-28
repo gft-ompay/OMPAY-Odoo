@@ -40,6 +40,9 @@ class PaymentProvider(models.Model):
         ],
         default='bank_hosted',
         required_if_provider='ompay',
+        # Not copied, like the PCI acknowledgement below: a duplicated provider (or the copy Odoo
+        # makes when a company is created) starts as Bank Hosted instead of failing the PCI check.
+        copy=False,
     )
     ompay_pci_ack = fields.Boolean(
         string="PCI DSS SAQ D Confirmed",
@@ -50,7 +53,7 @@ class PaymentProvider(models.Model):
 
     # === CONSTRAINT METHODS === #
 
-    @api.constrains('ompay_flow', 'ompay_pci_ack', 'state')
+    @api.constrains('ompay_flow', 'ompay_pci_ack')
     def _check_ompay_merchant_hosted_is_acknowledged(self):
         """Refuse to enable the Merchant Hosted flow without a PCI acknowledgement.
 
@@ -64,6 +67,22 @@ class PaymentProvider(models.Model):
                     "The Merchant Hosted flow sends full card numbers through your server, which"
                     " requires PCI DSS SAQ D compliance. Confirm compliance on the OMPAY provider"
                     " form, or use the Bank Hosted flow instead."
+                ))
+
+    @api.constrains('is_published', 'ompay_api_key', 'ompay_api_secret')
+    def _check_ompay_credentials_are_set_before_publishing(self):
+        """Refuse to publish OMPAY without its key and secret.
+
+        Odoo 20 asks for the credentials of a live provider only. A provider that customers can
+        see but has no credentials would be offered at checkout and then refuse every payment, so
+        the sandbox needs them as well as soon as the provider is published. (The secret is
+        readable by administrators only, hence the sudo.)
+        """
+        for provider in self.sudo().filtered(lambda p: p.code == 'ompay' and p.is_published):
+            if not (provider.ompay_api_key and provider.ompay_api_secret):
+                raise ValidationError(_(
+                    "Enter the OMPAY API key and secret before publishing the provider: customers"
+                    " would be offered OMPAY at checkout and every payment would be refused."
                 ))
 
     # === COMPUTE METHODS === #
@@ -84,21 +103,12 @@ class PaymentProvider(models.Model):
             return super()._get_default_payment_method_codes()
         return const.DEFAULT_PAYMENT_METHOD_CODES
 
-    def _should_build_inline_form(self, is_validation=False):
-        """Override of `payment` to build an inline form only for Merchant Hosted.
-
-        Bank Hosted has nothing to collect on the store: the customer is sent
-        straight to the OMPAY payment page.
-        """
-        if self.code != 'ompay':
-            return super()._should_build_inline_form(is_validation=is_validation)
-        return self.ompay_flow == 'merchant_hosted'
-
     def _ompay_is_production(self):
         """Return whether the provider points at the live API.
 
-        Odoo's own provider state is the single source of truth here, so there is
-        no separate environment setting to keep in sync with it.
+        Odoo's own live mode switch (`is_live`) is the single source of truth here, so there is
+        no separate environment setting to keep in sync with it. Odoo 20 replaced the
+        `state` field (disabled / test / enabled) of earlier versions with this switch.
 
         Note: `self.ensure_one()`
 
@@ -106,7 +116,7 @@ class PaymentProvider(models.Model):
         :rtype: bool
         """
         self.ensure_one()
-        return self.state == 'enabled'
+        return self.is_live
 
     @staticmethod
     def _ompay_round_amount(amount, currency_code):
